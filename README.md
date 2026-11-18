@@ -30,3 +30,10 @@
 4. **Monitor Serial output** (`115200` baud) — choose one of:
    - **Arduino IDE / `arduino-cli` Serial Monitor**:
      ```bash
+     arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
+     ```
+   - **Python Live GUI Dashboard (`Tkinter` + `PySerial`)**:
+     ```bash
+     python3 irrigation_monitor.py
+     ```
+     > **Note:** Only one application can open a serial port at a time. Close the Arduino IDE Serial Monitor before clicking **Connect** in `irrigation_monitor.py` (the GUI also includes a built-in Serial Monitor log and a **Demo Mode** button for offline testing).
