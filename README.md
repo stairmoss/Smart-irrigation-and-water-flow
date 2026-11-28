@@ -1,39 +1,68 @@
-# Arduino-Based Smart Irrigation and Water Flow Controller
+# Smart Irrigation and Water Flow Controller
 
-## Pinout
+An Arduino-based automated irrigation controller that monitors soil moisture and water flow in real time, drives a 2-channel relay module, and streams live telemetry to both the Arduino Serial Monitor and a Python (`Tkinter` + `PySerial`) desktop dashboard.
 
-| Component | Arduino Pin | Notes |
-| --- | --- | --- |
-| Water Flow Sensor (Signal) | `D2` | Hardware interrupt (`INT0`), `INPUT_PULLUP` |
-| Soil Moisture Sensor (DO) | `D3` | Digital input (`HIGH` = Dry by default) |
-| Relay Channel 1 (IN1) | `D8` | Active-LOW by default |
-| Relay Channel 2 (IN2) | `D9` | Active-LOW by default |
+## Features
 
-## Compile & Upload with `arduino-cli`
+- **Automated Soil-Based Irrigation (`D3`)**: Immediately turns both relay channels ON when soil is dry (`LOW` / no signal) and turns them OFF when soil is wet (`HIGH` / signal present).
+- **2-Channel Relay Control (`D8`, `D9`)**: Drives both relay channels together with configurable active-HIGH / active-LOW logic (`RELAY_ACTIVE_LOW = false` by default).
+- **Continuous Water Flow Sensing (`D2`)**: Uses hardware external interrupt (`INT0`) to count flow pulses and compute real-time flow rate (`L/min`) and cumulative volume (`L`) every second.
+- **Live Python GUI Dashboard (`irrigation_monitor.py`)**: Displays Soil Moisture, Relay State, Water Flow Rate, and Total Volume cards alongside a live Serial Monitor log and an offline **Demo Mode**.
 
-1. **Compile** for Arduino Uno:
-   ```bash
-   arduino-cli compile --fqbn arduino:avr:uno smart_irrigation_controller
-   ```
-   *(For Arduino Nano, use `--fqbn arduino:avr:nano` or `--fqbn arduino:avr:nano:cpu=atmega328old`.)*
+## Hardware Pinout
 
-2. **Check connected board port**:
-   ```bash
-   arduino-cli board list
-   ```
+| Component | Arduino Pin | Mode / Configuration | Notes |
+| --- | --- | --- | --- |
+| Water Flow Sensor (Signal) | `D2` | `INPUT_PULLUP` (`INT0`) | Rising-edge pulse interrupt |
+| Soil Moisture Sensor (DO) | `D3` | `INPUT` | `LOW` = Dry (ON), `HIGH` = Wet (OFF) |
+| Relay Channel 1 (IN1) | `D8` | `OUTPUT` | Active-HIGH (`HIGH` = ON, `LOW` = OFF) |
+| Relay Channel 2 (IN2) | `D9` | `OUTPUT` | Active-HIGH (`HIGH` = ON, `LOW` = OFF) |
 
-3. **Upload** (replace `/dev/ttyUSB0` or `/dev/ttyACM0` with your detected port):
-   ```bash
-   arduino-cli upload -p /dev/ttyACM0 --fqbn arduino:avr:uno smart_irrigation_controller
-   ```
+## Configuration
 
-4. **Monitor Serial output** (`115200` baud) — choose one of:
-   - **Arduino IDE / `arduino-cli` Serial Monitor**:
-     ```bash
-     arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
-     ```
-   - **Python Live GUI Dashboard (`Tkinter` + `PySerial`)**:
-     ```bash
-     python3 irrigation_monitor.py
-     ```
-     > **Note:** Only one application can open a serial port at a time. Close the Arduino IDE Serial Monitor before clicking **Connect** in `irrigation_monitor.py` (the GUI also includes a built-in Serial Monitor log and a **Demo Mode** button for offline testing).
+Adjustable constants in [`smart_irrigation_controller.ino`](smart_irrigation_controller/smart_irrigation_controller.ino):
+
+- `RELAY_ACTIVE_LOW`: `false` for active-HIGH relay modules (`true` for active-LOW).
+- `SOIL_DRY_STATE`: `LOW` when dry (`HIGH` if your sensor outputs `HIGH` when dry).
+- `FLOW_CALIBRATION_FACTOR`: `7.5f` for YF-S201 (`Hz = 7.5 * L/min`).
+
+## Getting Started
+
+### 1. Compile & Upload with `arduino-cli`
+
+```bash
+# Compile for Arduino Uno (use arduino:avr:nano for Nano)
+arduino-cli compile --fqbn arduino:avr:uno smart_irrigation_controller
+
+# Check connected serial port
+arduino-cli board list
+
+# Upload to the detected port (e.g., /dev/ttyUSB0 or /dev/ttyACM0)
+arduino-cli upload -p /dev/ttyUSB0 --fqbn arduino:avr:uno smart_irrigation_controller
+```
+
+### 2. Monitor Live Telemetry
+
+Choose **one** serial viewer at a time (only one application can hold a serial port open):
+
+- **Python Live GUI Dashboard** (`Tkinter` + `PySerial`):
+  ```bash
+  python3 irrigation_monitor.py
+  ```
+  Select your port (e.g., `/dev/ttyUSB0`), set baud to `115200`, and click **Connect** (or click **Demo Mode** to preview without hardware).
+
+- **Arduino CLI / IDE Serial Monitor** (`115200` baud):
+  ```bash
+  arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
+  ```
+
+## Project Structure
+
+```text
+.
+├── smart_irrigation_controller/
+│   └── smart_irrigation_controller.ino   # Arduino firmware
+├── irrigation_monitor.py                 # Tkinter + PySerial live dashboard
+├── README.md                             # Project documentation
+└── .gitignore
+```
