@@ -1,138 +1,247 @@
 /*
- * Arduino-Based Smart Irrigation and Water Flow Controller
+ * Arduino-Based Smart Irrigation, Advisory & Two-Way Runoff Controller
  *
- * Hardware Connections:
- *   - Soil Moisture Sensor (Digital Out) -> D3
- *   - Water Flow Sensor (Pulse Out)      -> D2 (External Interrupt INT0)
- *   - 2-Channel Relay Module:
- *       Relay 1 (IN1)                    -> D8
- *       Relay 2 (IN2)                    -> D9
- *
- * Behavior:
- *   - Reads digital soil moisture sensor on D3 (with debounce).
- *   - When soil is dry (water needed), turns ON both Relay 1 (D8) and Relay 2 (D9).
- *   - When soil is wet, turns OFF both relays.
- *   - Continuously measures water flow rate (L/min) and total volume (L) via D2 interrupt.
- *   - Prints live telemetry over Serial at 115200 baud.
+ * Exact Pin Mapping (D2 - D7):
+ *   D2 : DHT22 Temperature & Humidity Sensor (DATA)
+ *   D3 : Soil Moisture Sensor (DO Digital Out)
+ *   D4 : Relay IN1 - Main Supply Pump / Valve
+ *   D5 : Relay IN2 - Drain / Runoff Recovery Pump
+ *   D6 : SG90 Micro Servo (PWM) - 3-Way Diverter Gate
+ *          0 deg   = Supply Open
+ *          90 deg  = Locked / Closed
+ *          180 deg = Runoff Drain Open
+ *   D7 : KY-018 / LM393 LDR Light Sensor (DO Digital Out)
  */
 
 #include <Arduino.h>
+#include <DHT.h>
+#include <Servo.h>
 
 // ============================================================================
-// Pin Definitions
+// Pin Definitions (D2 - D7)
 // ============================================================================
-constexpr uint8_t PIN_FLOW_SENSOR   = 2;  // Interrupt pin (INT0 on Uno/Nano)
-constexpr uint8_t PIN_SOIL_MOISTURE = 3;  // Digital soil moisture sensor
-constexpr uint8_t PIN_RELAY_1       = 8;  // 2-channel relay IN1
-constexpr uint8_t PIN_RELAY_2       = 9;  // 2-channel relay IN2
+constexpr uint8_t PIN_DHT           = 2;  // DHT22 Data
+constexpr uint8_t PIN_SOIL_MOISTURE = 3;  // Soil Moisture DO
+constexpr uint8_t PIN_RELAY_SUPPLY  = 4;  // Relay IN1: Main Supply Pump
+constexpr uint8_t PIN_RELAY_DRAIN   = 5;  // Relay IN2: Runoff Recovery Pump
+constexpr uint8_t PIN_SERVO_GATE    = 6;  // SG90 3-Way Diverter Gate
+constexpr uint8_t PIN_LDR           = 7;  // LDR Light Sensor DO
 
 // ============================================================================
-// Sensor & Relay Configuration
+// Sensor, Relay & Servo Configuration
 // ============================================================================
-// Set to false for active-HIGH relay modules (HIGH = ON, LOW = OFF).
-// Set to true for active-LOW relay modules (LOW = ON, HIGH = OFF).
-constexpr bool RELAY_ACTIVE_LOW = false;
+#define DHTTYPE DHT22
+DHT dht(PIN_DHT, DHTTYPE);
+Servo diverterServo;
+
+// Most 2-channel 5V optocoupled relay modules are active-LOW (LOW = ON, HIGH = OFF).
+// Set to false if your relay module is active-HIGH (HIGH = ON, LOW = OFF).
+constexpr bool RELAY_ACTIVE_LOW = true;
 constexpr uint8_t RELAY_ON  = RELAY_ACTIVE_LOW ? LOW : HIGH;
 constexpr uint8_t RELAY_OFF = RELAY_ACTIVE_LOW ? HIGH : LOW;
 
-// Digital soil moisture module outputs LOW when soil is DRY, HIGH when WET.
-// Change to HIGH if your sensor outputs HIGH when dry.
-constexpr uint8_t SOIL_DRY_STATE = LOW;
+// Digital soil sensor: HIGH = Dry, LOW = Wet (flip to LOW if your module is inverted)
+constexpr uint8_t SOIL_DRY_STATE = HIGH;
 
-// Calibration factor for YF-S201 Hall-effect flow sensor:
-// Frequency (Hz) = 7.5 * Flow rate (L/min)  [some variants use 4.5]
-constexpr float FLOW_CALIBRATION_FACTOR = 7.5f;
+// Digital LDR module: LOW = Bright Sun, HIGH = Shade/Evening (flip if inverted)
+constexpr uint8_t LDR_BRIGHT_STATE = LOW;
 
-// Timing constant
-constexpr unsigned long SAMPLE_INTERVAL_MS = 1000;  // 1-second flow/telemetry window
+// Evaporation risk threshold (Bright Sun + Temp >= threshold)
+constexpr float HIGH_TEMP_THRESHOLD_C = 32.0f;
+
+// Servo angles for 3-Way Diverter Gate
+constexpr int ANGLE_SUPPLY_OPEN = 0;
+constexpr int ANGLE_LOCKED      = 90;
+constexpr int ANGLE_DRAIN_OPEN  = 180;
+
+// Sensing & runoff timings (DHT22 needs >= 2000 ms between reads)
+constexpr unsigned long SAMPLE_INTERVAL_MS   = 2500;   // 2.5-second cycle
+constexpr unsigned long DRAIN_DURATION_MS    = 10000;  // 10s runoff recovery
 
 // ============================================================================
 // Global State
 // ============================================================================
-volatile unsigned long flowPulseCount = 0;
+bool autoMode       = false;  // Default MANUAL: only monitor until farmer clicks Start/Irrigate
+bool supplyOn       = false;
+bool drainOn        = false;
+int  servoAngle     = ANGLE_LOCKED;
 
-unsigned long lastSampleTimeMs = 0;
-double totalVolumeLiters       = 0.0;
-bool irrigationActive          = false;
+unsigned long lastSampleMs = 0;
+unsigned long drainStartMs = 0;
 
-// Interrupt Service Routine for water flow sensor pulses
-void onFlowPulse() {
-  flowPulseCount++;
+void setSupplyRelay(bool on) {
+  supplyOn = on;
+  digitalWrite(PIN_RELAY_SUPPLY, on ? RELAY_ON : RELAY_OFF);
 }
 
-void setRelays(bool turnOn) {
-  uint8_t state = turnOn ? RELAY_ON : RELAY_OFF;
-  digitalWrite(PIN_RELAY_1, state);
-  digitalWrite(PIN_RELAY_2, state);
-  irrigationActive = turnOn;
+void setDrainRelay(bool on) {
+  drainOn = on;
+  digitalWrite(PIN_RELAY_DRAIN, on ? RELAY_ON : RELAY_OFF);
+}
+
+void setGateAngle(int angle) {
+  servoAngle = constrain(angle, 0, 180);
+  diverterServo.write(servoAngle);
+}
+
+void stopAllLocked() {
+  setSupplyRelay(false);
+  setDrainRelay(false);
+  setGateAngle(ANGLE_LOCKED);
+}
+
+void startSupplyDrip() {
+  setGateAngle(ANGLE_SUPPLY_OPEN);
+  setSupplyRelay(true);
+  setDrainRelay(true);
+}
+
+void startRunoffDrain() {
+  setSupplyRelay(false);
+  setGateAngle(ANGLE_DRAIN_OPEN);
+  setDrainRelay(true);
+  drainStartMs = millis();
+  Serial.println(F("EVENT:Excess water diverted back to storage tank."));
+}
+
+void handleSerialCommand(const String &cmd, bool soilDry, bool brightSun, float tempC) {
+  if (cmd == F("MODE:AUTO")) {
+    autoMode = true;
+    Serial.println(F("EVENT:Switched to AUTO mode."));
+  } else if (cmd == F("MODE:MANUAL")) {
+    autoMode = false;
+    Serial.println(F("EVENT:Switched to ADVISORY / MANUAL mode."));
+  } else if (cmd == F("STOP")) {
+    stopAllLocked();
+    Serial.println(F("EVENT:All pumps stopped — valve locked at 90 deg."));
+  } else if (cmd == F("DRAIN")) {
+    startRunoffDrain();
+  } else if (cmd == F("FORCE_IRRIGATE")) {
+    startSupplyDrip();
+    Serial.println(F("EVENT:Force Override — Servo 0 deg, Relays IN1 (D4) & IN2 (D5) ON."));
+  } else if (cmd.startsWith(F("SERVO:"))) {
+    int angle = cmd.substring(6).toInt();
+    setGateAngle(angle);
+    Serial.print(F("EVENT:Servo (D6) moved to "));
+    Serial.print(servoAngle);
+    Serial.println(F(" deg."));
+  } else if (cmd == F("IRRIGATE")) {
+    bool highEvap = brightSun && (!isnan(tempC) && tempC >= HIGH_TEMP_THRESHOLD_C);
+    if (!soilDry) {
+      Serial.println(F("EVENT:Blocked — Water NOT needed (soil moisture is already sufficient)."));
+    } else if (highEvap) {
+      Serial.println(F("EVENT:Warning — Water needed, but high evaporation right now (use Force Override)."));
+    } else {
+      startSupplyDrip();
+      Serial.println(F("EVENT:Water NEEDED — starting root drip (Servo 0 deg, D4 & D5 ON)."));
+    }
+  }
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(50);
 
-  // Pre-set relay outputs to OFF before enabling OUTPUT mode to avoid boot glitch
-  digitalWrite(PIN_RELAY_1, RELAY_OFF);
-  digitalWrite(PIN_RELAY_2, RELAY_OFF);
-  pinMode(PIN_RELAY_1, OUTPUT);
-  pinMode(PIN_RELAY_2, OUTPUT);
-  setRelays(false);
+  digitalWrite(PIN_RELAY_SUPPLY, RELAY_OFF);
+  digitalWrite(PIN_RELAY_DRAIN, RELAY_OFF);
+  pinMode(PIN_RELAY_SUPPLY, OUTPUT);
+  pinMode(PIN_RELAY_DRAIN, OUTPUT);
 
   pinMode(PIN_SOIL_MOISTURE, INPUT);
-  pinMode(PIN_FLOW_SENSOR, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_FLOW_SENSOR), onFlowPulse, RISING);
+  pinMode(PIN_LDR, INPUT);
 
-  lastSampleTimeMs = millis();
+  diverterServo.attach(PIN_SERVO_GATE);
+  stopAllLocked();
 
-  Serial.println(F("=== Smart Irrigation & Water Flow Controller ==="));
-  Serial.println(F("Pins: Flow=D2 | Soil=D3 | Relay1=D8 | Relay2=D9"));
+  dht.begin();
+  lastSampleMs = millis();  // Allow 2.5s stabilization before first DHT22 read
+
+  Serial.println(F("EVENT:Controller booted (D2=DHT22, D3=Soil, D4=IN1, D5=IN2, D6=Servo, D7=LDR)."));
 }
 
 void loop() {
-  unsigned long now = millis();
-  unsigned long elapsedMs = now - lastSampleTimeMs;
+  static float lastTempC = NAN;
+  static float lastHum   = NAN;
 
-  if (elapsedMs < SAMPLE_INTERVAL_MS) {
+  // Handle incoming commands from the dashboard
+  if (Serial.available() > 0) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.length() > 0) {
+      bool freshDry = (digitalRead(PIN_SOIL_MOISTURE) == SOIL_DRY_STATE);
+      bool freshSun = (digitalRead(PIN_LDR) == LDR_BRIGHT_STATE);
+      handleSerialCommand(cmd, freshDry, freshSun, lastTempC);
+    }
+  }
+
+  unsigned long now = millis();
+
+  // Auto-stop runoff drain pump after DRAIN_DURATION_MS
+  if (drainOn && (now - drainStartMs >= DRAIN_DURATION_MS)) {
+    stopAllLocked();
+    Serial.println(F("EVENT:Runoff recovery complete — valve locked at 90 deg."));
+  }
+
+  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) {
     return;
   }
+  lastSampleMs = now;
 
-  // Safely snapshot and reset pulse counter
-  noInterrupts();
-  unsigned long pulses = flowPulseCount;
-  flowPulseCount = 0;
-  interrupts();
+  // Read D2 (DHT22), D3 (Soil), D7 (LDR)
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (!isnan(t)) lastTempC = t;
+  if (!isnan(h)) lastHum = h;
+  bool lastDry = (digitalRead(PIN_SOIL_MOISTURE) == SOIL_DRY_STATE);
+  bool lastSun = (digitalRead(PIN_LDR) == LDR_BRIGHT_STATE);
 
-  lastSampleTimeMs = now;
+  bool highEvap = lastSun && (!isnan(lastTempC) && lastTempC >= HIGH_TEMP_THRESHOLD_C);
 
-  // Calculate flow rate (L/min) and incremental volume (L)
-  float elapsedSec = elapsedMs / 1000.0f;
-  float pulseFreqHz = pulses / elapsedSec;
-  float flowRateLpm = pulseFreqHz / FLOW_CALIBRATION_FACTOR;
-  double volumeThisWindowL = (flowRateLpm / 60.0) * elapsedSec;
-  totalVolumeLiters += volumeThisWindowL;
-
-  // Read soil moisture sensor: if DRY -> turn BOTH relays ON; if WET -> turn BOTH OFF
-  bool soilNeedsWater = (digitalRead(PIN_SOIL_MOISTURE) == SOIL_DRY_STATE);
-
-  if (soilNeedsWater) {
-    if (!irrigationActive) {
-      setRelays(true);
-      Serial.println(F("[ACTION] Soil is DRY -> Turning BOTH relays ON"));
-    }
-  } else {
-    if (irrigationActive) {
-      setRelays(false);
-      Serial.println(F("[ACTION] Soil is WET -> Turning BOTH relays OFF"));
+  // AUTO mode logic
+  if (autoMode && !drainOn) {
+    if (lastDry && !highEvap) {
+      if (!supplyOn) {
+        startSupplyDrip();
+        Serial.println(F("EVENT:Auto-drip started (Soil DRY, safe sun/temp)."));
+      }
+    } else if (lastDry && highEvap) {
+      if (supplyOn) {
+        stopAllLocked();
+        Serial.println(F("EVENT:Auto-drip paused — high sun/evaporation risk."));
+      }
+    } else {
+      // Soil is WET
+      if (supplyOn) {
+        stopAllLocked();
+        Serial.println(F("EVENT:Soil is WET — supply pump stopped, valve locked at 90 deg."));
+      }
     }
   }
 
-  // Print telemetry
-  Serial.print(F("Soil: "));
-  Serial.print(soilNeedsWater ? F("DRY") : F("WET"));
-  Serial.print(F(" | Relays(8,9): "));
-  Serial.print(irrigationActive ? F("ON ") : F("OFF"));
-  Serial.print(F(" | Flow: "));
-  Serial.print(flowRateLpm, 2);
-  Serial.print(F(" L/min | Total: "));
-  Serial.print(totalVolumeLiters, 3);
-  Serial.println(F(" L"));
+  // Stream structured telemetry every 2 seconds
+  Serial.print(F("TELEM|TEMP:"));
+  if (isnan(lastTempC)) Serial.print(F("ERR"));
+  else Serial.print(lastTempC, 1);
+
+  Serial.print(F("|HUM:"));
+  if (isnan(lastHum)) Serial.print(F("ERR"));
+  else Serial.print(lastHum, 1);
+
+  Serial.print(F("|SOIL:"));
+  Serial.print(lastDry ? F("DRY") : F("WET"));
+
+  Serial.print(F("|LDR:"));
+  Serial.print(lastSun ? F("BRIGHT") : F("SHADE"));
+
+  Serial.print(F("|IN1:"));
+  Serial.print(supplyOn ? F("ON") : F("OFF"));
+
+  Serial.print(F("|IN2:"));
+  Serial.print(drainOn ? F("ON") : F("OFF"));
+
+  Serial.print(F("|SERVO:"));
+  Serial.print(servoAngle);
+
+  Serial.print(F("|MODE:"));
+  Serial.println(autoMode ? F("AUTO") : F("MANUAL"));
 }

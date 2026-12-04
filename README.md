@@ -1,68 +1,37 @@
-# Smart Irrigation and Water Flow Controller
+# Smart Irrigation, Advisory & Two-Way Runoff Controller
 
-An Arduino-based automated irrigation controller that monitors soil moisture and water flow in real time, drives a 2-channel relay module, and streams live telemetry to both the Arduino Serial Monitor and a Python (`Tkinter` + `PySerial`) desktop dashboard.
+An Arduino-based smart irrigation system with DHT22 temperature/humidity evaporation risk tracking, digital soil moisture sensing, LDR sunlight detection, a 2-channel relay pump controller, an SG90 3-way diverter servo valve, and a Python (`Tkinter` + `PySerial` + `PyAutoGUI`) farmer dashboard.
 
-## Features
+## Exact Pin Mapping (`D2` – `D7`)
 
-- **Automated Soil-Based Irrigation (`D3`)**: Immediately turns both relay channels ON when soil is dry (`LOW` / no signal) and turns them OFF when soil is wet (`HIGH` / signal present).
-- **2-Channel Relay Control (`D8`, `D9`)**: Drives both relay channels together with configurable active-HIGH / active-LOW logic (`RELAY_ACTIVE_LOW = false` by default).
-- **Continuous Water Flow Sensing (`D2`)**: Uses hardware external interrupt (`INT0`) to count flow pulses and compute real-time flow rate (`L/min`) and cumulative volume (`L`) every second.
-- **Live Python GUI Dashboard (`irrigation_monitor.py`)**: Displays Soil Moisture, Relay State, Water Flow Rate, and Total Volume cards alongside a live Serial Monitor log and an offline **Demo Mode**.
+| Component | Arduino Pin | Function |
+| --- | --- | --- |
+| DHT22 Temp & Humidity Sensor (`DATA`) | `D2` | Air temperature & humidity for evaporation risk |
+| Soil Moisture Sensor (`DO`) | `D3` | Digital dry (`HIGH`) vs. wet (`LOW`) threshold |
+| Relay `IN1` | `D4` | Main Supply Pump / Valve (waters roots) |
+| Relay `IN2` | `D5` | Drain / Runoff Recovery Pump (recycles excess water) |
+| SG90 Micro Servo (`PWM`) | `D6` | 3-Way Diverter Gate (`0°` Supply, `90°` Locked, `180°` Drain) |
+| KY-018 / LM393 LDR Sensor (`DO`) | `D7` | Bright midday sun (`LOW`) vs. shade/evening (`HIGH`) |
 
-## Hardware Pinout
+## System Workflow
 
-| Component | Arduino Pin | Mode / Configuration | Notes |
-| --- | --- | --- | --- |
-| Water Flow Sensor (Signal) | `D2` | `INPUT_PULLUP` (`INT0`) | Rising-edge pulse interrupt |
-| Soil Moisture Sensor (DO) | `D3` | `INPUT` | `LOW` = Dry (ON), `HIGH` = Wet (OFF) |
-| Relay Channel 1 (IN1) | `D8` | `OUTPUT` | Active-HIGH (`HIGH` = ON, `LOW` = OFF) |
-| Relay Channel 2 (IN2) | `D9` | `OUTPUT` | Active-HIGH (`HIGH` = ON, `LOW` = OFF) |
+- **2-Second Continuous Sensing**: Streams `D2` (Temp/Humidity), `D3` (Soil), `D7` (LDR), `D6` (Servo angle), and `D4`/`D5` (Relay states) to the dashboard.
+- **Smart "Irrigate" Advisory Check**:
+  - **Soil already wet (`D3 = WET`)**: Blocks watering and alerts `"Water NOT needed — soil moisture is already sufficient."`
+  - **Soil dry + bright sun & high heat (`D7 = BRIGHT` & `Temp >= 32°C`)**: Warns of high evaporation and offers **Force Override** or evening scheduling.
+  - **Soil dry + safe sun/temp**: Confirms `"Water NEEDED — starting root drip"`, sets Servo (`D6`) to `0°`, and turns Relay `IN1` (`D4`) ON.
+- **AUTO Mode & Runoff Protection**: Waters automatically in `AUTO` mode under safe sun/heat until `D3` flips wet, and supports two-way runoff recovery (`D4` OFF, `D6 = 180°`, `D5` ON).
 
-## Configuration
-
-Adjustable constants in [`smart_irrigation_controller.ino`](smart_irrigation_controller/smart_irrigation_controller.ino):
-
-- `RELAY_ACTIVE_LOW`: `false` for active-HIGH relay modules (`true` for active-LOW).
-- `SOIL_DRY_STATE`: `LOW` when dry (`HIGH` if your sensor outputs `HIGH` when dry).
-- `FLOW_CALIBRATION_FACTOR`: `7.5f` for YF-S201 (`Hz = 7.5 * L/min`).
-
-## Getting Started
-
-### 1. Compile & Upload with `arduino-cli`
+## Compile, Upload & Run Dashboard
 
 ```bash
-# Compile for Arduino Uno (use arduino:avr:nano for Nano)
+# Install required Arduino library (one-time)
+arduino-cli lib install "DHT sensor library"
+
+# Compile & upload
 arduino-cli compile --fqbn arduino:avr:uno smart_irrigation_controller
-
-# Check connected serial port
-arduino-cli board list
-
-# Upload to the detected port (e.g., /dev/ttyUSB0 or /dev/ttyACM0)
 arduino-cli upload -p /dev/ttyUSB0 --fqbn arduino:avr:uno smart_irrigation_controller
-```
 
-### 2. Monitor Live Telemetry
-
-Choose **one** serial viewer at a time (only one application can hold a serial port open):
-
-- **Python Live GUI Dashboard** (`Tkinter` + `PySerial`):
-  ```bash
-  python3 irrigation_monitor.py
-  ```
-  Select your port (e.g., `/dev/ttyUSB0`), set baud to `115200`, and click **Connect** (or click **Demo Mode** to preview without hardware).
-
-- **Arduino CLI / IDE Serial Monitor** (`115200` baud):
-  ```bash
-  arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
-  ```
-
-## Project Structure
-
-```text
-.
-├── smart_irrigation_controller/
-│   └── smart_irrigation_controller.ino   # Arduino firmware
-├── irrigation_monitor.py                 # Tkinter + PySerial live dashboard
-├── README.md                             # Project documentation
-└── .gitignore
+# Launch Python Dashboard (Tkinter + PySerial + PyAutoGUI)
+python3 irrigation_monitor.py
 ```
