@@ -18,9 +18,9 @@
 #include <Servo.h>
 
 // ============================================================================
-// Pin Definitions (D2 - D7)
+// Pin Definitions (A0, D3 - D7)
 // ============================================================================
-constexpr uint8_t PIN_DHT           = 2;  // DHT22 Data
+constexpr uint8_t PIN_DHT           = A0; // DHT22 Data (moved to A0)
 constexpr uint8_t PIN_SOIL_MOISTURE = 3;  // Soil Moisture DO
 constexpr uint8_t PIN_RELAY_SUPPLY  = 4;  // Relay IN1: Main Supply Pump
 constexpr uint8_t PIN_RELAY_DRAIN   = 5;  // Relay IN2: Runoff Recovery Pump
@@ -49,13 +49,14 @@ constexpr uint8_t LDR_BRIGHT_STATE = LOW;
 // Evaporation risk threshold (Bright Sun + Temp >= threshold)
 constexpr float HIGH_TEMP_THRESHOLD_C = 32.0f;
 
-// Servo angles for 3-Way Diverter Gate
-constexpr int ANGLE_SUPPLY_OPEN = 0;
+// Servo angles for 3-Way Diverter Gate (15-165 avoids SG90 end-stop stalling)
+constexpr int ANGLE_SUPPLY_OPEN = 15;
 constexpr int ANGLE_LOCKED      = 90;
-constexpr int ANGLE_DRAIN_OPEN  = 180;
+constexpr int ANGLE_DRAIN_OPEN  = 165;
 
-// Sensing & runoff timings (DHT22 needs >= 2000 ms between reads)
-constexpr unsigned long SAMPLE_INTERVAL_MS   = 2500;   // 2.5-second cycle
+// Sensing & runoff timings (DHT22 needs >= 2000 ms between reads; telemetry every 500ms)
+constexpr unsigned long TELEM_INTERVAL_MS    = 500;    // 0.5-second instant telemetry TX
+constexpr unsigned long DHT_INTERVAL_MS      = 2500;   // 2.5-second DHT22 read
 constexpr unsigned long DRAIN_DURATION_MS    = 10000;  // 10s runoff recovery
 
 // ============================================================================
@@ -66,7 +67,8 @@ bool supplyOn       = false;
 bool drainOn        = false;
 int  servoAngle     = ANGLE_LOCKED;
 
-unsigned long lastSampleMs = 0;
+unsigned long lastTelemMs  = 0;
+unsigned long lastDhtMs    = 0;
 unsigned long drainStartMs = 0;
 
 void setSupplyRelay(bool on) {
@@ -81,7 +83,11 @@ void setDrainRelay(bool on) {
 
 void setGateAngle(int angle) {
   servoAngle = constrain(angle, 0, 180);
+  if (!diverterServo.attached()) {
+    diverterServo.attach(PIN_SERVO_GATE);
+  }
   diverterServo.write(servoAngle);
+  delay(350);  // Allow servo to reach target before any DHT22 interrupt-disabled read
 }
 
 void stopAllLocked() {
@@ -151,12 +157,16 @@ void setup() {
   pinMode(PIN_LDR, INPUT);
 
   diverterServo.attach(PIN_SERVO_GATE);
+  // Startup sweep so user can immediately verify servo movement on boot
+  setGateAngle(ANGLE_SUPPLY_OPEN);
+  setGateAngle(ANGLE_DRAIN_OPEN);
   stopAllLocked();
 
   dht.begin();
-  lastSampleMs = millis();  // Allow 2.5s stabilization before first DHT22 read
+  lastTelemMs = millis();
+  lastDhtMs   = millis();
 
-  Serial.println(F("EVENT:Controller booted (D2=DHT22, D3=Soil, D4=IN1, D5=IN2, D6=Servo, D7=LDR)."));
+  Serial.println(F("EVENT:Controller booted (A0=DHT22, D3=Soil, D4=IN1, D5=IN2, D6=Servo, D7=LDR)."));
 }
 
 void loop() {
@@ -182,16 +192,23 @@ void loop() {
     Serial.println(F("EVENT:Runoff recovery complete — valve locked at 90 deg."));
   }
 
-  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) {
+  // Read DHT22 every 2.5 seconds (skip humidity read if temp failed to avoid double timeout)
+  if (now - lastDhtMs >= DHT_INTERVAL_MS) {
+    lastDhtMs = now;
+    float t = dht.readTemperature();
+    if (!isnan(t)) {
+      lastTempC = t;
+      float h = dht.readHumidity();
+      if (!isnan(h)) lastHum = h;
+    }
+  }
+
+  if (now - lastTelemMs < TELEM_INTERVAL_MS) {
     return;
   }
-  lastSampleMs = now;
+  lastTelemMs = now;
 
-  // Read D2 (DHT22), D3 (Soil), D7 (LDR)
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
-  if (!isnan(t)) lastTempC = t;
-  if (!isnan(h)) lastHum = h;
+  // Read D3 (Soil) and D7 (LDR) every 1 second
   bool lastDry = (digitalRead(PIN_SOIL_MOISTURE) == SOIL_DRY_STATE);
   bool lastSun = (digitalRead(PIN_LDR) == LDR_BRIGHT_STATE);
 
